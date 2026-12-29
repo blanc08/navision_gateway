@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bb8::{ManageConnection, Pool};
@@ -30,6 +31,7 @@ pub trait NavisionDataSource: Send + Sync {
 
 pub struct TiberiusConnectionManager {
     config: NavisionConfig,
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl TiberiusConnectionManager {
@@ -45,14 +47,27 @@ impl TiberiusConnectionManager {
 
         if self.config.encrypt {
             tds.encryption(EncryptionLevel::Required);
-            if self.config.trust_server_certificate {
-                tds.trust_cert();
-            }
         } else {
-            tds.encryption(EncryptionLevel::NotSupported);
+            tds.encryption(EncryptionLevel::Off);
+        }
+
+        if self.config.trust_server_certificate {
+            tds.trust_cert();
         }
 
         tds
+    }
+
+    fn record_error(&self, message: String) {
+        if let Ok(mut guard) = self.last_error.lock() {
+            *guard = Some(message);
+        }
+    }
+
+    fn clear_error(&self) {
+        if let Ok(mut guard) = self.last_error.lock() {
+            *guard = None;
+        }
     }
 }
 
@@ -64,31 +79,45 @@ impl ManageConnection for TiberiusConnectionManager {
         let tds = self.build_tds_config();
         let addr = tds.get_addr();
 
-        let connect_timeout = Duration::from_secs(self.config.query_timeout_seconds.max(5));
+        let connect_timeout = Duration::from_secs(self.config.query_timeout_seconds.clamp(5, 15));
         let tcp = timeout(connect_timeout, TcpStream::connect(&addr))
             .await
             .map_err(|_| {
-                tracing::error!(addr = %addr, "TCP connect to Navision SQL Server timed out");
+                let msg = format!("TCP connect to {addr} timed out");
+                tracing::error!("{msg}");
+                self.record_error(msg);
                 NavisionError::Timeout
             })?
             .map_err(|err| {
-                tracing::error!(addr = %addr, error = %err, "TCP connect to Navision SQL Server failed");
-                NavisionError::Connection(err.to_string())
+                let msg = format!("TCP connect to {addr} failed: {err}");
+                tracing::error!("{msg}");
+                self.record_error(msg.clone());
+                NavisionError::Connection(msg)
             })?;
 
-        tcp.set_nodelay(true)
-            .map_err(|err| NavisionError::Connection(err.to_string()))?;
+        tcp.set_nodelay(true).map_err(|err| {
+            let msg = format!("TCP set_nodelay failed: {err}");
+            self.record_error(msg.clone());
+            NavisionError::Connection(msg)
+        })?;
 
-        timeout(connect_timeout, Client::connect(tds, tcp.compat_write()))
+        let client = timeout(connect_timeout, Client::connect(tds, tcp.compat_write()))
             .await
             .map_err(|_| {
-                tracing::error!(addr = %addr, "TDS login/TLS handshake to Navision SQL Server timed out");
+                let msg = format!("TDS login/TLS handshake to {addr} timed out");
+                tracing::error!("{msg}");
+                self.record_error(msg);
                 NavisionError::Timeout
             })?
             .map_err(|err| {
-                tracing::error!(addr = %addr, error = %err, "TDS login/TLS handshake to Navision SQL Server failed");
-                NavisionError::Connection(err.to_string())
-            })
+                let msg = format!("TDS login/TLS handshake to {addr} failed: {err}");
+                tracing::error!("{msg}");
+                self.record_error(msg.clone());
+                NavisionError::Connection(msg)
+            })?;
+
+        self.clear_error();
+        Ok(client)
     }
 
     async fn is_valid(&self, conn: &mut Self::Connection) -> Result<(), Self::Error> {
@@ -110,20 +139,37 @@ impl ManageConnection for TiberiusConnectionManager {
 pub struct NavisionReader {
     config: NavisionConfig,
     pool: Pool<TiberiusConnectionManager>,
+    last_connect_error: Arc<Mutex<Option<String>>>,
 }
 
 impl NavisionReader {
     pub fn new(config: NavisionConfig) -> Self {
+        let last_connect_error = Arc::new(Mutex::new(None));
         let manager = TiberiusConnectionManager {
             config: config.clone(),
+            last_error: Arc::clone(&last_connect_error),
         };
 
         let pool = Pool::builder()
             .max_size(config.pool_max_size.max(1))
-            .connection_timeout(Duration::from_secs(config.query_timeout_seconds.max(5)))
+            .connection_timeout(Duration::from_secs(config.query_timeout_seconds.clamp(5, 15)))
             .build_unchecked(manager);
 
-        Self { config, pool }
+        Self {
+            config,
+            pool,
+            last_connect_error,
+        }
+    }
+
+    fn format_pool_error(&self, err: impl std::fmt::Display) -> NavisionError {
+        if let Ok(guard) = self.last_connect_error.lock()
+            && let Some(ref detail) = *guard
+        {
+            return NavisionError::Connection(detail.clone());
+        }
+
+        NavisionError::Connection(err.to_string())
     }
 
     fn query_timeout(&self) -> Duration {
@@ -136,7 +182,7 @@ impl NavisionReader {
             .pool
             .get()
             .await
-            .map_err(|err| NavisionError::Connection(err.to_string()))?;
+            .map_err(|err| self.format_pool_error(err))?;
 
         timeout(self.query_timeout(), async {
             conn.simple_query("SELECT 1 AS ok")
@@ -230,7 +276,7 @@ impl NavisionReader {
             .pool
             .get()
             .await
-            .map_err(|err| NavisionError::Connection(err.to_string()))?;
+            .map_err(|err| self.format_pool_error(err))?;
 
         let raw_rows: Vec<Row> = timeout(self.query_timeout(), async {
             let stream = query
