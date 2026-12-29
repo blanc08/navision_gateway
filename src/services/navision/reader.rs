@@ -65,18 +65,30 @@ impl ManageConnection for TiberiusConnectionManager {
         let addr = tds.get_addr();
 
         let connect_timeout = Duration::from_secs(self.config.query_timeout_seconds.max(5));
-        let tcp = timeout(connect_timeout, TcpStream::connect(addr))
+        let tcp = timeout(connect_timeout, TcpStream::connect(&addr))
             .await
-            .map_err(|_| NavisionError::Timeout)?
-            .map_err(|err| NavisionError::Connection(err.to_string()))?;
+            .map_err(|_| {
+                tracing::error!(addr = %addr, "TCP connect to Navision SQL Server timed out");
+                NavisionError::Timeout
+            })?
+            .map_err(|err| {
+                tracing::error!(addr = %addr, error = %err, "TCP connect to Navision SQL Server failed");
+                NavisionError::Connection(err.to_string())
+            })?;
 
         tcp.set_nodelay(true)
             .map_err(|err| NavisionError::Connection(err.to_string()))?;
 
         timeout(connect_timeout, Client::connect(tds, tcp.compat_write()))
             .await
-            .map_err(|_| NavisionError::Timeout)?
-            .map_err(|err| NavisionError::Connection(err.to_string()))
+            .map_err(|_| {
+                tracing::error!(addr = %addr, "TDS login/TLS handshake to Navision SQL Server timed out");
+                NavisionError::Timeout
+            })?
+            .map_err(|err| {
+                tracing::error!(addr = %addr, error = %err, "TDS login/TLS handshake to Navision SQL Server failed");
+                NavisionError::Connection(err.to_string())
+            })
     }
 
     async fn is_valid(&self, conn: &mut Self::Connection) -> Result<(), Self::Error> {
